@@ -57,7 +57,8 @@ func (s *server) handlePutEntry(w http.ResponseWriter, r *http.Request, userID i
 	var req struct {
 		Ciphertext string `json:"ciphertext"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEntrySize*2)).Decode(&req); err != nil {
+	// Body size is capped by limitBody (maxEntrySize*2 for this route).
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}

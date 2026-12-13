@@ -105,7 +105,30 @@ func newServer(db *sql.DB, origin, proxySecret string) (*server, http.Handler, e
 	mux.HandleFunc("PUT /api/entries/{id}", s.requireAuth(s.handlePutEntry))
 	mux.HandleFunc("DELETE /api/entries/{id}", s.requireAuth(s.handleDeleteEntry))
 
-	return s, securityHeaders(csrfGuard(mux)), nil
+	return s, securityHeaders(csrfGuard(limitBody(mux))), nil
+}
+
+// Request size limits. Nothing the API accepts is large: WebAuthn responses
+// are a few KB, wrapped keys 60 bytes, and an entry is capped at maxEntrySize
+// (base64 in JSON, hence the factor of two).
+const (
+	maxBodySize       = 64 * 1024
+	maxWrappedKeySize = 128 // IV (12) + AES-256 key (32) + GCM tag (16) = 60; some headroom
+	maxUsernameLen    = 64
+)
+
+// limitBody caps every request body before any handler or library reads it,
+// so no endpoint — in particular none of the unauthenticated ones — can be
+// made to buffer an arbitrarily large JSON value.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit := int64(maxBodySize)
+		if strings.HasPrefix(r.URL.Path, "/api/entries/") {
+			limit = maxEntrySize * 2
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // securityHeaders applies the strict defaults from the plan. TLS/HSTS is

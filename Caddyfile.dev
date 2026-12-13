@@ -4,6 +4,9 @@
 #   go run . serve -origin https://localhost
 localhost {
 	header Strict-Transport-Security "max-age=31536000"
+	request_body {
+		max_size 256KB
+	}
 	# Single-tenant dev box: no proxy secret needed (gk falls back to trusting
 	# a loopback peer). We still overwrite XFF with the real peer so the
 	# rate-limiter sees per-client IPs rather than a client-supplied value.

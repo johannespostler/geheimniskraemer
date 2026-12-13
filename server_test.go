@@ -6,8 +6,11 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -459,4 +462,47 @@ func TestAPICacheControl(t *testing.T) {
 	if got := w.Header().Get("Cache-Control"); got != "no-store" {
 		t.Errorf("Cache-Control = %q, want no-store", got)
 	}
+}
+
+// Oversized input must be refused before it is buffered, stored or logged.
+func TestRequestSizeLimits(t *testing.T) {
+	s, h := newTestServer(t)
+	uid := seedUser(t, s.db, "alice")
+	sess := seedSession(t, s.db, uid)
+	seedCredential(t, s.db, uid, "empty", []byte{})
+	b64 := base64.RawURLEncoding.EncodeToString
+	big := strings.Repeat("a", maxBodySize+1)
+
+	// unauthenticated endpoints: a body over the cap fails to decode
+	wantStatus(t, call(h, "POST", "/api/recover/begin", "", map[string]any{"username": big}), 400)
+	wantStatus(t, call(h, "POST", "/api/register/begin", "", map[string]any{"token": big}), 400)
+	// ...including the ones whose body is parsed by the WebAuthn library
+	req := httptest.NewRequest("POST", "/api/login/finish", strings.NewReader(big))
+	req.Header.Set("X-GK-CSRF", "1")
+	limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n, err := io.Copy(io.Discard, r.Body); err == nil || n > maxBodySize {
+			t.Fatalf("read %d bytes, err %v: body not capped", n, err)
+		}
+	})).ServeHTTP(httptest.NewRecorder(), req)
+
+	// an over-long username gets the uniform recovery denial and stays out of the log
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	long := strings.Repeat("u", maxUsernameLen+1)
+	wantStatus(t, call(h, "POST", "/api/recover/begin", "", map[string]any{"username": long, "verifier": b64(make([]byte, 32))}), 403)
+	if strings.Contains(logged.String(), long) {
+		t.Fatal("over-long username was logged")
+	}
+
+	// wrapped-key blobs are capped, so they cannot be used to bypass the entry quota
+	huge := b64(make([]byte, maxWrappedKeySize+1))
+	wantStatus(t, call(h, "POST", "/api/recovery", sess, map[string]any{"verifier": b64(make([]byte, 32)), "wrapped": huge}), 400)
+	wantStatus(t, call(h, "POST", "/api/credentials/vault-key", sess, map[string]any{"credentialId": "empty", "wrapped": huge}), 400)
+	wantStatus(t, call(h, "POST", "/api/credentials/vault-key", sess, map[string]any{"credentialId": "empty", "wrapped": b64(fakeWrapped(1))}), 204)
+
+	// entries keep their larger allowance: a maximum-size entry still fits
+	id := "00000000-0000-4000-8000-000000000001"
+	wantStatus(t, call(h, "PUT", "/api/entries/"+id, sess, map[string]any{"ciphertext": b64(make([]byte, maxEntrySize))}), 204)
+	wantStatus(t, call(h, "PUT", "/api/entries/"+id, sess, map[string]any{"ciphertext": b64(make([]byte, maxEntrySize*2))}), 400)
 }

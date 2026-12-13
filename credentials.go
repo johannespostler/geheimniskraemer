@@ -215,7 +215,7 @@ func (s *server) handleSetRecovery(w http.ResponseWriter, r *http.Request, userI
 	}
 	verifier, err1 := base64.RawURLEncoding.DecodeString(req.Verifier)
 	wrapped, err2 := base64.RawURLEncoding.DecodeString(req.Wrapped)
-	if err1 != nil || err2 != nil || len(verifier) != 32 || len(wrapped) < 28 {
+	if err1 != nil || err2 != nil || len(verifier) != 32 || len(wrapped) < 28 || len(wrapped) > maxWrappedKeySize {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -244,6 +244,12 @@ func (s *server) handleRecoverBegin(w http.ResponseWriter, r *http.Request) {
 		log.Printf("gk: recovery denied for %q: %s", req.Username, reason)
 		time.Sleep(500 * time.Millisecond) // blunt brute-force damper
 		http.Error(w, "recovery failed — check the username and make sure you use the most recent recovery code", http.StatusForbidden)
+	}
+	if len(req.Username) > maxUsernameLen {
+		// No account has such a name; keep the input out of the log.
+		req.Username = "(over-long username)"
+		deny("username too long")
+		return
 	}
 	if err != nil {
 		deny("malformed verifier")

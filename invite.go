@@ -16,6 +16,9 @@ func cmdInvite(args []string) error {
 		return fmt.Errorf("usage: gk invite [-db path] [-origin url] [-ttl dur] <username>")
 	}
 	username := fl.Arg(0)
+	if username == "" || len(username) > maxUsernameLen {
+		return fmt.Errorf("username must be 1-%d bytes long", maxUsernameLen)
+	}
 
 	db, err := openDB(*dbPath)
 	if err != nil {

@@ -302,7 +302,7 @@ func (s *server) handleSetVaultKey(w http.ResponseWriter, r *http.Request, userI
 		return
 	}
 	wrapped, err := base64.RawURLEncoding.DecodeString(req.Wrapped)
-	if err != nil || len(wrapped) < 28 { // 12B IV + 16B GCM tag minimum
+	if err != nil || len(wrapped) < 28 || len(wrapped) > maxWrappedKeySize { // 12B IV + 16B GCM tag minimum
 		http.Error(w, "bad wrapped key", http.StatusBadRequest)
 		return
 	}

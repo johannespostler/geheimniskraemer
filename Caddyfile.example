@@ -31,6 +31,12 @@ vault.example.com {
 	@static not path /api/*
 	encode @static zstd gzip
 
+	# Nothing the API accepts is large (gk itself caps bodies at 64-128 KB);
+	# refuse oversized uploads here, before they reach the app.
+	request_body {
+		max_size 256KB
+	}
+
 	reverse_proxy 127.0.0.1:8087 {
 		# Overwrite (not append) X-Forwarded-For with the real peer as Caddy
 		# saw it, so a client cannot smuggle a spoofed value through us. The
