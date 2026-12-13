@@ -23,7 +23,7 @@ type server struct {
 	origin     string // external origin, e.g. https://vault.example.com
 	wa         *webauthn.WebAuthn
 	ceremonies *ceremonyStore
-	totpRL     *rateLimiter // per-user TOTP attempt limiter (6-digit codes; IP limiting alone is not enough)
+	totpRL     *rateLimiter // per-user limiter for TOTP enrollment attempts; verification of an enrolled secret uses the persistent lockout in checkTOTP
 }
 
 func cmdServe(args []string) error {

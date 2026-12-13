@@ -125,10 +125,9 @@ func (s *server) handleAddCredFinish(w http.ResponseWriter, r *http.Request, use
 	// attestation, parsed by the library.
 	if cred.Flags.BackupEligible {
 		if _, enrolled := s.userTOTP(userID); enrolled {
-			ok, limited := s.checkTOTP(userID, r.Header.Get("X-GK-TOTP"))
-			if limited {
-				w.Header().Set("Retry-After", "60")
-				http.Error(w, "too many attempts — wait a minute", http.StatusTooManyRequests)
+			ok, wait := s.checkTOTP(userID, r.Header.Get("X-GK-TOTP"))
+			if wait > 0 {
+				totpLocked(w, wait)
 				return
 			}
 			if !ok {

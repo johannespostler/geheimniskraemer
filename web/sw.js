@@ -2,7 +2,7 @@
 // immediately; cache is the fallback when offline. API responses are never
 // cached — the vault exists only encrypted on the server and decrypted in
 // page memory, never in cache storage.
-const CACHE = "gk-shell-v8";
+const CACHE = "gk-shell-v9";
 const SHELL = [
   "/", "/style.css", "/app.js", "/crypto.js", "/import.js", "/totp.js", "/qr.js", "/icon.svg", "/manifest.json",
   "/fonts/NebulaSans-Book.woff2", "/fonts/NebulaSans-Bold.woff2",

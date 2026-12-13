@@ -73,6 +73,10 @@ func openDB(path string) (*sql.DB, error) {
 		`ALTER TABLE users ADD COLUMN recovery_wrapped_key BLOB`,
 		`ALTER TABLE users ADD COLUMN totp_secret BLOB`,       // RFC 6238 secret, NULL = not enrolled
 		`ALTER TABLE users ADD COLUMN totp_last_step INTEGER`, // last accepted time-step, replay guard
+		// Brute-force lockout for TOTP (persisted so a restart doesn't reset it).
+		`ALTER TABLE users ADD COLUMN totp_fails INTEGER NOT NULL DEFAULT 0`,             // consecutive wrong codes
+		`ALTER TABLE users ADD COLUMN totp_locked_until INTEGER`,                         // unix time; NULL = not locked
+		`ALTER TABLE users ADD COLUMN totp_fails_since_login INTEGER NOT NULL DEFAULT 0`, // shown to the user at next login
 	} {
 		if _, err := db.Exec(alter); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			db.Close()

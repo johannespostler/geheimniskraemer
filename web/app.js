@@ -12,6 +12,7 @@ let vaultKey = null; // non-extractable CryptoKey while unlocked
 let username = null;
 let entries = []; // [{id, data: {name, website, username, password, notes}}]
 let clipboardTimer = null;
+let totpFailures = 0; // wrong two-factor codes since the last login, reported by the server at login
 // The credential that unlocked this session and its wrapped vault key: lets
 // us re-obtain an extractable vault key (fresh PRF assertion) when wrapping
 // for a new passkey or recovery code, without keeping raw key bytes around.
@@ -194,6 +195,7 @@ async function login() {
   // assertion above stays valid — only the server's release is gated.
   if (finish.totpRequired) finish = await loginTOTP();
   username = finish.username;
+  totpFailures = finish.totpFailures || 0;
 
   let prfOut = ext.prf?.results?.first ? new Uint8Array(ext.prf.results.first) : null;
   if (!prfOut && ext.prf === undefined) {
@@ -637,6 +639,7 @@ function lock() {
   entries = [];
   $("list").replaceChildren();
   $("search").value = "";
+  $("totp-fail-banner").hidden = true;
   show("login");
   api("/api/logout", {}).catch(() => {});
 }
@@ -682,6 +685,13 @@ async function enterVault() {
   showList();
   armAutoLock();
   updateSyncedBanner().catch(() => {});
+  // Wrong two-factor codes since the last login: the only sign the owner gets
+  // that someone holding one of their synced passkeys is guessing codes.
+  $("totp-fail-text").textContent = totpFailures === 1
+    ? "1 wrong two-factor code was entered for your account since your last login."
+    : `${totpFailures} wrong two-factor codes were entered for your account since your last login.`;
+  $("totp-fail-banner").hidden = totpFailures === 0;
+  totpFailures = 0;
 }
 
 // Nag (dismissible): every vault-capable passkey lives in a cloud sync
@@ -903,6 +913,7 @@ function init() {
   };
   $("btn-add-passkey").onclick = () => addPasskey().catch(fail);
   $("banner-settings").onclick = () => { $("synced-banner").hidden = true; openSettings().catch(fail); };
+  $("totp-fail-dismiss").onclick = () => { $("totp-fail-banner").hidden = true; };
   $("banner-dismiss").onclick = () => {
     localStorage.setItem("gk-synced-nag", "off");
     $("synced-banner").hidden = true;

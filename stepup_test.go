@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -116,6 +117,118 @@ func TestLoginTOTPPerUserLimiter(t *testing.T) {
 	}
 	if last != http.StatusTooManyRequests {
 		t.Fatalf("6th attempt = %d, want 429", last)
+	}
+}
+
+// The lockout must persist in the DB, reject even the correct code while it
+// holds, escalate on the next streak, and reset only on a correct code.
+func TestTOTPLockout(t *testing.T) {
+	s, h := newTestServer(t)
+	uid := seedUser(t, s.db, "alice")
+	seedCredential(t, s.db, uid, "credA", fakeWrapped(1))
+	secret := []byte("12345678901234567890")
+	enrollTOTP(t, s, uid, secret)
+
+	lockedFor := func() int64 {
+		var until int64
+		s.db.QueryRow(`SELECT coalesce(totp_locked_until, 0) - unixepoch() FROM users WHERE id = ?`, uid).Scan(&until)
+		return until
+	}
+	near := func(got int64, want time.Duration) bool {
+		return got > int64(want.Seconds())-5 && got <= int64(want.Seconds())
+	}
+
+	// 4 wrong codes: plain 401s, pending login stays retryable
+	ck := pendingTOTP(t, s, uid, "credA", "alice")
+	for i := 0; i < totpLockEvery-1; i++ {
+		w := callWithCookies(h, "POST", "/api/login/totp", map[string]any{"code": "000000"}, ck)
+		wantStatus(t, w, 401)
+		ck = cookieNamed(w, "gk_wa")
+	}
+	// 5th: locked, with Retry-After, and the pending login is dropped
+	w := callWithCookies(h, "POST", "/api/login/totp", map[string]any{"code": "000000"}, ck)
+	wantStatus(t, w, 429)
+	if w.Header().Get("Retry-After") == "" || cookieNamed(w, "gk_wa") != nil {
+		t.Fatal("lock must set Retry-After and must not re-arm the pending login")
+	}
+	if got := lockedFor(); !near(got, totpLockBase) {
+		t.Fatalf("first lock = %ds, want ~%s", got, totpLockBase)
+	}
+
+	// the correct code is refused while locked, on every code-gated endpoint
+	ck = pendingTOTP(t, s, uid, "credA", "alice")
+	w = callWithCookies(h, "POST", "/api/login/totp", map[string]any{"code": currentCode(secret)}, ck)
+	wantStatus(t, w, 429)
+	if cookieNamed(w, sessionCookie) != nil {
+		t.Fatal("locked account must not get a session")
+	}
+	sess := seedSession(t, s.db, uid)
+	wantStatus(t, call(h, "POST", "/api/totp/disable", sess, map[string]any{"code": currentCode(secret)}), 429)
+
+	// a fresh server on the same DB (restart) is still locked
+	s2, _, err := newServer(s.db, s.origin, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, wait := s2.checkTOTP(uid, currentCode(secret)); ok || wait == 0 {
+		t.Fatal("lock must not depend on in-memory state")
+	}
+
+	// lock expires; the next streak of 5 locks for twice as long
+	expire := func() { s.db.Exec(`UPDATE users SET totp_locked_until = unixepoch() - 1 WHERE id = ?`, uid) }
+	expire()
+	for i := 0; i < totpLockEvery; i++ {
+		s.checkTOTP(uid, "000000")
+	}
+	if got := lockedFor(); !near(got, 2*totpLockBase) {
+		t.Fatalf("second lock = %ds, want ~%s", got, 2*totpLockBase)
+	}
+
+	// escalation is capped
+	s.db.Exec(`UPDATE users SET totp_fails = 5000 - 1, totp_locked_until = NULL WHERE id = ?`, uid)
+	s.checkTOTP(uid, "000000")
+	if got := lockedFor(); !near(got, totpLockMax) {
+		t.Fatalf("capped lock = %ds, want ~%s", got, totpLockMax)
+	}
+
+	// after expiry a correct code logs in, clears the streak, and the login
+	// reports the wrong codes entered since the last one
+	expire()
+	var fails int
+	s.db.QueryRow(`SELECT totp_fails_since_login FROM users WHERE id = ?`, uid).Scan(&fails)
+	ck = pendingTOTP(t, s, uid, "credA", "alice")
+	w = callWithCookies(h, "POST", "/api/login/totp", map[string]any{"code": currentCode(secret)}, ck)
+	wantStatus(t, w, 200)
+	var resp struct {
+		TOTPFailures int `json:"totpFailures"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	if fails == 0 || resp.TOTPFailures != fails {
+		t.Fatalf("totpFailures = %d, want %d", resp.TOTPFailures, fails)
+	}
+	var streak, since int
+	var until *int64
+	s.db.QueryRow(`SELECT totp_fails, totp_fails_since_login, totp_locked_until FROM users WHERE id = ?`, uid).Scan(&streak, &since, &until)
+	if streak != 0 || since != 0 || until != nil {
+		t.Fatalf("after success: fails=%d since=%d locked=%v", streak, since, until)
+	}
+}
+
+// Concurrent guesses must not get more attempts than the limit allows.
+func TestTOTPLockoutConcurrent(t *testing.T) {
+	s, _ := newTestServer(t)
+	uid := seedUser(t, s.db, "alice")
+	enrollTOTP(t, s, uid, []byte("12345678901234567890"))
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.checkTOTP(uid, "000000") }()
+	}
+	wg.Wait()
+	var streak int
+	s.db.QueryRow(`SELECT totp_fails FROM users WHERE id = ?`, uid).Scan(&streak)
+	if streak != totpLockEvery {
+		t.Fatalf("%d attempts were evaluated, want exactly %d", streak, totpLockEvery)
 	}
 }
 

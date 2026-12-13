@@ -1,10 +1,13 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/base32"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -29,28 +32,93 @@ func (s *server) userTOTP(userID int64) (secret []byte, ok bool) {
 	return secret, true
 }
 
-// checkTOTP runs the full verification for one submitted code: per-user
-// attempt limit, ±1-step window, and the replay guard (a step is accepted at
-// most once, atomically, so one code cannot be double-spent concurrently).
-func (s *server) checkTOTP(userID int64, code string) (ok, limited bool) {
-	if !s.totpRL.allow(fmt.Sprintf("totp:%d", userID)) {
-		return false, true
+// TOTP brute-force lockout. A 6-digit code with a ±1-step window has three
+// valid values in a million, so a plain rate limit is not enough: at a steady
+// 5 guesses a minute an attacker holding a synced passkey wins in about a
+// month. Instead, every totpLockEvery-th consecutive wrong code locks
+// verification, starting at totpLockBase and doubling up to totpLockMax. Only
+// a correct code resets the streak, so sustained guessing settles at
+// totpLockEvery attempts per day. The state lives in the users table and
+// survives restarts.
+//
+// Only someone who already holds one of the user's passkeys or a session can
+// trigger the lock, and it never blocks device-bound passkeys, trusted
+// devices or the recovery code — so it cannot be used to lock the owner out.
+const (
+	totpLockEvery = 5
+	totpLockBase  = 15 * time.Minute
+	totpLockMax   = 24 * time.Hour
+)
+
+// checkTOTP runs the full verification for one submitted code: lockout,
+// ±1-step window, and the replay guard (a step is accepted at most once,
+// atomically, so one code cannot be double-spent concurrently). wait > 0
+// means verification is locked for that long; the code was not accepted.
+func (s *server) checkTOTP(userID int64, code string) (ok bool, wait time.Duration) {
+	now := time.Now()
+	// Reserve the attempt before looking at the code: count it as a failure
+	// and, on every totpLockEvery-th one, set the lock — in one statement, so
+	// concurrent guesses cannot slip past the limit. A correct code undoes it.
+	res, err := s.db.Exec(`UPDATE users SET
+			totp_fails = totp_fails + 1,
+			totp_locked_until = CASE WHEN (totp_fails + 1) % ?1 = 0
+				THEN ?2 + min(?3, ?4 * (1 << min((totp_fails + 1) / ?1 - 1, 20)))
+				ELSE totp_locked_until END
+		WHERE id = ?5 AND totp_secret IS NOT NULL
+			AND (totp_locked_until IS NULL OR totp_locked_until <= ?2)`,
+		totpLockEvery, now.Unix(), int64(totpLockMax.Seconds()), int64(totpLockBase.Seconds()), userID)
+	if err != nil {
+		return false, 0
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, s.totpLockRemaining(userID, now) // locked, or not enrolled (wait = 0)
 	}
 	secret, enrolled := s.userTOTP(userID)
 	if !enrolled {
-		return false, false
+		return false, 0
 	}
-	step, ok := verifyTOTP(secret, code, time.Now())
-	if !ok {
-		return false, false
+	if step, valid := verifyTOTP(secret, code, now); valid {
+		res, err := s.db.Exec(`UPDATE users SET totp_last_step = ?, totp_fails = 0, totp_locked_until = NULL
+			WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)`, step, userID, step)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n == 1 {
+				return true, 0
+			}
+		}
 	}
-	res, err := s.db.Exec(`UPDATE users SET totp_last_step = ? WHERE id = ?
-		AND (totp_last_step IS NULL OR totp_last_step < ?)`, step, userID, step)
-	if err != nil {
-		return false, false
+	s.db.Exec(`UPDATE users SET totp_fails_since_login = totp_fails_since_login + 1 WHERE id = ?`, userID)
+	return false, s.totpLockRemaining(userID, now)
+}
+
+// totpLockRemaining returns how long TOTP verification stays locked for the
+// user, or 0 if it is not locked.
+func (s *server) totpLockRemaining(userID int64, now time.Time) time.Duration {
+	var until sql.NullInt64
+	s.db.QueryRow(`SELECT totp_locked_until FROM users WHERE id = ?`, userID).Scan(&until)
+	if !until.Valid || until.Int64 <= now.Unix() {
+		return 0
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, false
+	return time.Duration(until.Int64-now.Unix()) * time.Second
+}
+
+// totpLocked answers a request that hit the lockout.
+func totpLocked(w http.ResponseWriter, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())))
+	human := fmt.Sprintf("%d minutes", int(math.Ceil(wait.Minutes())))
+	if wait > 90*time.Minute {
+		human = fmt.Sprintf("%d hours", int(math.Ceil(wait.Hours())))
+	}
+	http.Error(w, "too many wrong codes — two-factor codes are locked for "+human, http.StatusTooManyRequests)
+}
+
+// takeTOTPFailures returns the number of wrong codes entered since the user's
+// last login and resets it; shown once in the vault so guessing is noticed.
+func (s *server) takeTOTPFailures(userID int64) (n int) {
+	s.db.QueryRow(`SELECT totp_fails_since_login FROM users WHERE id = ?`, userID).Scan(&n)
+	if n > 0 {
+		s.db.Exec(`UPDATE users SET totp_fails_since_login = 0 WHERE id = ?`, userID)
+	}
+	return n
 }
 
 // --- trusted devices ---
@@ -143,7 +211,8 @@ func (s *server) handleDeleteTrustedDevice(w http.ResponseWriter, r *http.Reques
 // handleLoginTOTP completes a login that was paused for TOTP. The pending
 // state lives in the ceremony store (single-use, 5-min TTL); on a wrong code
 // it is re-put with a fresh cookie so one typo doesn't force a full
-// re-authentication.
+// re-authentication. Once the lockout hits, the pending login is dropped: a
+// fresh passkey assertion is needed after the lock expires.
 func (s *server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 	cer, ok := s.ceremonies.take(r)
 	if !ok || cer.kind != "totp" {
@@ -158,14 +227,13 @@ func (s *server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	ok, limited := s.checkTOTP(cer.userID, req.Code)
+	ok, wait := s.checkTOTP(cer.userID, req.Code)
 	if !ok {
-		s.ceremonies.put(w, ceremony{kind: "totp", userID: cer.userID, credID: cer.credID, name: cer.name})
-		if limited {
-			w.Header().Set("Retry-After", "60")
-			http.Error(w, "too many attempts — wait a minute", http.StatusTooManyRequests)
+		if wait > 0 {
+			totpLocked(w, wait)
 			return
 		}
+		s.ceremonies.put(w, ceremony{kind: "totp", userID: cer.userID, credID: cer.credID, name: cer.name})
 		http.Error(w, "wrong code", http.StatusUnauthorized)
 		return
 	}
@@ -245,17 +313,16 @@ func (s *server) handleTOTPDisable(w http.ResponseWriter, r *http.Request, userI
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	ok, limited := s.checkTOTP(userID, req.Code)
-	if limited {
-		w.Header().Set("Retry-After", "60")
-		http.Error(w, "too many attempts — wait a minute", http.StatusTooManyRequests)
+	ok, wait := s.checkTOTP(userID, req.Code)
+	if wait > 0 {
+		totpLocked(w, wait)
 		return
 	}
 	if !ok {
 		http.Error(w, "wrong code", http.StatusForbidden)
 		return
 	}
-	s.db.Exec(`UPDATE users SET totp_secret = NULL, totp_last_step = NULL WHERE id = ?`, userID)
+	s.db.Exec(`UPDATE users SET totp_secret = NULL, totp_last_step = NULL, totp_fails = 0, totp_locked_until = NULL WHERE id = ?`, userID)
 	s.db.Exec(`DELETE FROM trusted_devices WHERE user_id = ?`, userID)
 	http.SetCookie(w, &http.Cookie{
 		Name: trustCookie, Value: "", Path: "/api", MaxAge: -1,

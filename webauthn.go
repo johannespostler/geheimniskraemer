@@ -256,7 +256,8 @@ func (s *server) finishLogin(w http.ResponseWriter, userID int64, credID, userna
 	var hasEntries bool
 	s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE user_id = ?)`, userID).Scan(&hasEntries)
 	s.createSession(w, userID)
-	resp := map[string]any{"username": username, "credentialId": credID, "wrappedVaultKey": nil, "hasEntries": hasEntries}
+	resp := map[string]any{"username": username, "credentialId": credID, "wrappedVaultKey": nil, "hasEntries": hasEntries,
+		"totpFailures": s.takeTOTPFailures(userID)}
 	if len(wrapped) > 0 {
 		resp["wrappedVaultKey"] = base64.RawURLEncoding.EncodeToString(wrapped)
 	}
