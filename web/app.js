@@ -104,6 +104,17 @@ async function createPasskey(optionsJSON) {
   return { cred, prfOut: prf.results?.first ? new Uint8Array(prf.results.first) : null };
 }
 
+// Serialize a WebAuthn response for the server WITHOUT the PRF extension
+// output. toJSON() copies clientExtensionResults verbatim, including
+// prf.results.first — the secret the vault's KEK is derived from. The server
+// has no use for it (it is not part of the signed authenticator data), and
+// sending it would hand the server everything needed to unwrap the vault key.
+function credJSON(cred) {
+  const json = cred.toJSON();
+  delete json.clientExtensionResults?.prf;
+  return json;
+}
+
 async function getPRFOutput(credentialIdBytes) {
   const cred = await navigator.credentials.get({
     publicKey: {
@@ -123,7 +134,7 @@ async function register() {
   const token = new URLSearchParams(location.search).get("invite");
   const begin = await api("/api/register/begin", { token });
   const { cred, prfOut: fromCreate } = await createPasskey(begin.publicKey);
-  const finish = await api("/api/register/finish", cred.toJSON());
+  const finish = await api("/api/register/finish", credJSON(cred));
   username = finish.username;
 
   let prfOut = fromCreate;
@@ -189,7 +200,7 @@ async function login() {
   options.extensions = { ...options.extensions, prf: { eval: { first: PRF_SALT } } };
   const cred = await navigator.credentials.get({ publicKey: options });
   const ext = cred.getClientExtensionResults();
-  let finish = await api("/api/login/finish", cred.toJSON());
+  let finish = await api("/api/login/finish", credJSON(cred));
   // Synced passkey on a TOTP-enrolled account: the server held back the
   // session and wrapped key until a code checks out. The PRF output from the
   // assertion above stays valid — only the server's release is gated.
@@ -270,7 +281,7 @@ async function recover() {
   const verifier = await deriveRecoveryVerifier(codeBytes);
   const begin = await api("/api/recover/begin", { username: name, verifier: b64u(verifier) });
   const { cred, prfOut: fromCreate } = await createPasskey(begin.publicKey);
-  const finish = await api("/api/recover/finish", cred.toJSON());
+  const finish = await api("/api/recover/finish", credJSON(cred));
   username = finish.username;
 
   const kekRec = await deriveRecoveryKEK(codeBytes);
@@ -530,7 +541,7 @@ async function addPasskey() {
       { input: "123456", button: "Confirm" });
     totpHeader = { "X-GK-TOTP": code };
   }
-  const finish = await api("/api/credentials/add/finish", cred.toJSON(), undefined, totpHeader);
+  const finish = await api("/api/credentials/add/finish", credJSON(cred), undefined, totpHeader);
   await guide("Add passkey — step 2 of 3",
     "Now confirm with a passkey you ALREADY use on this device. This unlocks your vault key so the new passkey can be granted access.");
   await provisionVaultKey(finish.credentialId, async () => {

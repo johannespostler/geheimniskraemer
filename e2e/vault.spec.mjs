@@ -39,10 +39,25 @@ test.afterAll(async () => {
   if (dir) await rm(dir, { recursive: true, force: true });
 });
 
+// The PRF output is the root of the vault's key hierarchy and must never be
+// sent to the server. PublicKeyCredential.toJSON() includes it in
+// clientExtensionResults, so every test watches all request bodies for it.
+const prfLeaks = [];
+function watchForPrfLeak(page) {
+  page.on("request", (req) => {
+    if (/"prf"/.test(req.postData() || "")) prfLeaks.push(`${req.method()} ${new URL(req.url()).pathname}`);
+  });
+}
+test.afterEach(() => {
+  const leaks = prfLeaks.splice(0);
+  expect(leaks, "PRF extension output was sent to the server").toEqual([]);
+});
+
 // A virtual CTAP2 authenticator with PRF (hmac-secret) support. Presence and
 // user verification are simulated automatically, so WebAuthn prompts resolve
 // without interaction.
 async function addAuthenticator(page, opts = {}) {
+  watchForPrfLeak(page);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
