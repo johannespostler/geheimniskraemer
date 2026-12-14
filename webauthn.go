@@ -41,6 +41,11 @@ func newWebAuthn(origin string) (*webauthn.WebAuthn, error) {
 	})
 }
 
+// ceremonyCookie references in-flight ceremony state. __Host- pins it to
+// exactly this origin (no Domain, Path=/, Secure), so a sibling subdomain
+// cannot plant or overwrite it — same rule as the session cookie.
+const ceremonyCookie = "__Host-gk_wa"
+
 // ceremonyStore holds in-flight WebAuthn ceremony state server-side,
 // referenced by an HttpOnly cookie. In-memory is fine: ceremonies are
 // short-lived and a restart only aborts logins in progress.
@@ -75,13 +80,13 @@ func (c *ceremonyStore) put(w http.ResponseWriter, cer ceremony) {
 	c.m[id] = cer
 	c.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
-		Name: "gk_wa", Value: id, Path: "/api", MaxAge: 300,
+		Name: ceremonyCookie, Value: id, Path: "/", MaxAge: 300,
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
 	})
 }
 
 func (c *ceremonyStore) take(r *http.Request) (ceremony, bool) {
-	ck, err := r.Cookie("gk_wa")
+	ck, err := r.Cookie(ceremonyCookie)
 	if err != nil {
 		return ceremony{}, false
 	}

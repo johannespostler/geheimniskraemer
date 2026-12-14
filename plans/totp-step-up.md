@@ -95,7 +95,7 @@ After `FinishDiscoverableLogin` succeeds:
 
 1. `needsTOTP := cred.Flags.BackupEligible && userHasTOTP(u.id)`
    - No TOTP enrolled ⇒ normal login, no flags, no forcing (TOTP is opt-in).
-2. If `needsTOTP`, check the trusted-device cookie (`gk_trust`): valid,
+2. If `needsTOTP`, check the trusted-device cookie (`__Host-gk_trust`): valid,
    unexpired row for **this user** ⇒ skip TOTP, bump `last_seen`, extend
    `expires_at` (sliding 60 days).
 3. Otherwise do **not** call `createSession` and do **not** return
@@ -114,7 +114,7 @@ New endpoint `POST /api/login/totp` (IP-rate-limited):
   `credID`, return the same payload `handleLoginFinish` returns today, plus —
   if the client asked with `{"trust": true}` — mint a trusted-device token:
   random 32B, store hash + UA label + `expires_at = now+60d`, set cookie
-  `gk_trust` (`HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=60d`).
+  `__Host-gk_trust` (`HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=60d`).
   Only a successful TOTP verification ever sets or extends... (correction:
   step 2 above extends on use; acceptable — the extension happens only after a
   fresh passkey assertion by the same user, and absolute cap below).

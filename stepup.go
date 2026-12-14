@@ -18,7 +18,7 @@ import (
 // account-level: one secret per user, enrolled from settings.
 
 const (
-	trustCookie      = "gk_trust"
+	trustCookie      = "__Host-gk_trust"    // __Host-: see sessionCookie; requires Path=/
 	trustSlidingTTL  = 60 * 24 * time.Hour  // extended on each use
 	trustAbsoluteTTL = 180 * 24 * time.Hour // hard cap from created_at
 )
@@ -157,7 +157,7 @@ func (s *server) mintTrustedDevice(w http.ResponseWriter, r *http.Request, userI
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: trustCookie, Value: token, Path: "/api", MaxAge: int(trustAbsoluteTTL.Seconds()),
+		Name: trustCookie, Value: token, Path: "/", MaxAge: int(trustAbsoluteTTL.Seconds()),
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
 	})
 }
@@ -325,7 +325,7 @@ func (s *server) handleTOTPDisable(w http.ResponseWriter, r *http.Request, userI
 	s.db.Exec(`UPDATE users SET totp_secret = NULL, totp_last_step = NULL, totp_fails = 0, totp_locked_until = NULL WHERE id = ?`, userID)
 	s.db.Exec(`DELETE FROM trusted_devices WHERE user_id = ?`, userID)
 	http.SetCookie(w, &http.Cookie{
-		Name: trustCookie, Value: "", Path: "/api", MaxAge: -1,
+		Name: trustCookie, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
 	})
 	w.WriteHeader(http.StatusNoContent)

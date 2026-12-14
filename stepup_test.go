@@ -18,7 +18,7 @@ func pendingTOTP(t *testing.T, s *server, userID int64, credID, name string) *ht
 	w := httptest.NewRecorder()
 	s.ceremonies.put(w, ceremony{kind: "totp", userID: userID, credID: credID, name: name})
 	for _, ck := range w.Result().Cookies() {
-		if ck.Name == "gk_wa" {
+		if ck.Name == ceremonyCookie {
 			return ck
 		}
 	}
@@ -78,7 +78,7 @@ func TestLoginTOTPFlow(t *testing.T) {
 	if cookieNamed(w, sessionCookie) != nil {
 		t.Fatal("wrong code must not create a session")
 	}
-	retry := cookieNamed(w, "gk_wa")
+	retry := cookieNamed(w, ceremonyCookie)
 	if retry == nil {
 		t.Fatal("wrong code must re-put the pending ceremony")
 	}
@@ -143,12 +143,12 @@ func TestTOTPLockout(t *testing.T) {
 	for i := 0; i < totpLockEvery-1; i++ {
 		w := callWithCookies(h, "POST", "/api/login/totp", map[string]any{"code": "000000"}, ck)
 		wantStatus(t, w, 401)
-		ck = cookieNamed(w, "gk_wa")
+		ck = cookieNamed(w, ceremonyCookie)
 	}
 	// 5th: locked, with Retry-After, and the pending login is dropped
 	w := callWithCookies(h, "POST", "/api/login/totp", map[string]any{"code": "000000"}, ck)
 	wantStatus(t, w, 429)
-	if w.Header().Get("Retry-After") == "" || cookieNamed(w, "gk_wa") != nil {
+	if w.Header().Get("Retry-After") == "" || cookieNamed(w, ceremonyCookie) != nil {
 		t.Fatal("lock must set Retry-After and must not re-arm the pending login")
 	}
 	if got := lockedFor(); !near(got, totpLockBase) {
@@ -325,7 +325,7 @@ func TestTOTPEnrollment(t *testing.T) {
 	if begin.Secret == "" || !strings.HasPrefix(begin.Otpauth, "otpauth://totp/Geheimniskr%C3%A4mer:alice?") {
 		t.Fatalf("begin = %s", w.Body.String())
 	}
-	ck := cookieNamed(w, "gk_wa")
+	ck := cookieNamed(w, ceremonyCookie)
 
 	// wrong code: rejected, secret not persisted, retry cookie issued
 	sessCk := &http.Cookie{Name: sessionCookie, Value: sess}
@@ -335,7 +335,7 @@ func TestTOTPEnrollment(t *testing.T) {
 	if _, enrolled := s.userTOTP(uid); enrolled {
 		t.Fatal("wrong code must not enroll")
 	}
-	ck = cookieNamed(w, "gk_wa")
+	ck = cookieNamed(w, ceremonyCookie)
 
 	// the client cannot know the raw secret bytes; recover them from the DB-
 	// free path: decode the returned base32
