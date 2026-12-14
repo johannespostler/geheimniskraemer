@@ -506,3 +506,72 @@ func TestRequestSizeLimits(t *testing.T) {
 	wantStatus(t, call(h, "PUT", "/api/entries/"+id, sess, map[string]any{"ciphertext": b64(make([]byte, maxEntrySize))}), 204)
 	wantStatus(t, call(h, "PUT", "/api/entries/"+id, sess, map[string]any{"ciphertext": b64(make([]byte, maxEntrySize*2))}), 400)
 }
+
+// Session revocation: "sign out everywhere" ends all of the user's sessions,
+// revoking a passkey ends all but the one doing it, and neither touches
+// another user.
+func TestSessionRevocation(t *testing.T) {
+	s, h := newTestServer(t)
+	uid := seedUser(t, s.db, "alice")
+	seedCredential(t, s.db, uid, "keep", fakeWrapped(1))
+	seedCredential(t, s.db, uid, "stolen", fakeWrapped(2))
+	mine, other := seedSession(t, s.db, uid), seedSession(t, s.db, uid)
+	mallory := seedSession(t, s.db, seedUser(t, s.db, "mallory"))
+	me := func(sess string) int { return call(h, "GET", "/api/me", sess, nil).Code }
+
+	wantStatus(t, call(h, "POST", "/api/credentials/delete", mine, map[string]string{"credentialId": "stolen"}), 204)
+	if me(mine) != 200 || me(other) != 401 || me(mallory) != 200 {
+		t.Fatalf("after passkey revoke: mine=%d other=%d mallory=%d, want 200/401/200", me(mine), me(other), me(mallory))
+	}
+	// a refused revoke (not found) must not sign anyone out
+	other = seedSession(t, s.db, uid)
+	wantStatus(t, call(h, "POST", "/api/credentials/delete", mine, map[string]string{"credentialId": "nope"}), 404)
+	if me(other) != 200 {
+		t.Fatal("failed revoke ended a session")
+	}
+
+	wantStatus(t, call(h, "POST", "/api/sessions/revoke-all", "", map[string]any{}), 401)
+	wantStatus(t, call(h, "POST", "/api/sessions/revoke-all", mine, map[string]any{}), 204)
+	if me(mine) != 401 || me(other) != 401 || me(mallory) != 200 {
+		t.Fatalf("after sign out everywhere: mine=%d other=%d mallory=%d, want 401/401/200", me(mine), me(other), me(mallory))
+	}
+}
+
+// Usage timestamps are reported by the credentials listing.
+func TestUsageTimestamps(t *testing.T) {
+	s, h := newTestServer(t)
+	uid := seedUser(t, s.db, "alice")
+	sess := seedSession(t, s.db, uid)
+	seedCredential(t, s.db, uid, "used", fakeWrapped(1))
+	seedCredential(t, s.db, uid, "unused", fakeWrapped(2))
+	s.db.Exec(`UPDATE credentials SET last_used_at = 1234 WHERE id = 'used'`)
+
+	type listing struct {
+		Credentials []struct {
+			ID         string
+			LastUsedAt *int64 `json:"lastUsedAt"`
+		}
+		RecoverySetAt  *int64 `json:"recoverySetAt"`
+		RecoveryUsedAt *int64 `json:"recoveryUsedAt"`
+	}
+	get := func() (l listing) {
+		w := call(h, "GET", "/api/credentials", sess, nil)
+		wantStatus(t, w, 200)
+		json.Unmarshal(w.Body.Bytes(), &l)
+		return l
+	}
+	l := get()
+	for _, c := range l.Credentials {
+		if c.ID == "used" && (c.LastUsedAt == nil || *c.LastUsedAt != 1234) || c.ID == "unused" && c.LastUsedAt != nil {
+			t.Fatalf("lastUsedAt wrong for %s: %v", c.ID, c.LastUsedAt)
+		}
+	}
+	if l.RecoverySetAt != nil || l.RecoveryUsedAt != nil {
+		t.Fatal("recovery timestamps must be null before a code is set")
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	wantStatus(t, call(h, "POST", "/api/recovery", sess, map[string]any{"verifier": b64(make([]byte, 32)), "wrapped": b64(fakeWrapped(3))}), 204)
+	if l = get(); l.RecoverySetAt == nil || time.Now().Unix()-*l.RecoverySetAt > 5 || l.RecoveryUsedAt != nil {
+		t.Fatalf("after setting a code: setAt=%v usedAt=%v", l.RecoverySetAt, l.RecoveryUsedAt)
+	}
+}

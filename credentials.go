@@ -48,7 +48,7 @@ func exclusions(creds []webauthn.Credential) []protocol.CredentialDescriptor {
 // --- passkey management (authenticated) ---
 
 func (s *server) handleListCredentials(w http.ResponseWriter, r *http.Request, userID int64) {
-	rows, err := s.db.Query(`SELECT id, name, created_at, length(wrapped_vault_key) > 0, credential_data
+	rows, err := s.db.Query(`SELECT id, name, created_at, last_used_at, length(wrapped_vault_key) > 0, credential_data
 		FROM credentials WHERE user_id = ? ORDER BY created_at`, userID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -59,6 +59,7 @@ func (s *server) handleListCredentials(w http.ResponseWriter, r *http.Request, u
 		ID             string `json:"id"`
 		Name           string `json:"name"`
 		CreatedAt      int64  `json:"createdAt"`
+		LastUsedAt     *int64 `json:"lastUsedAt"` // last successful login assertion; null = never
 		HasVaultKey    bool   `json:"hasVaultKey"`
 		BackupEligible bool   `json:"backupEligible"` // synced passkey (BE flag)
 	}
@@ -66,7 +67,7 @@ func (s *server) handleListCredentials(w http.ResponseWriter, r *http.Request, u
 	for rows.Next() {
 		var c cred
 		var raw []byte
-		if err := rows.Scan(&c.ID, &c.Name, &c.CreatedAt, &c.HasVaultKey, &raw); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.CreatedAt, &c.LastUsedAt, &c.HasVaultKey, &raw); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
@@ -77,9 +78,12 @@ func (s *server) handleListCredentials(w http.ResponseWriter, r *http.Request, u
 		list = append(list, c)
 	}
 	var hasRecovery bool
-	s.db.QueryRow(`SELECT recovery_wrapped_key IS NOT NULL FROM users WHERE id = ?`, userID).Scan(&hasRecovery)
+	var recoverySetAt, recoveryUsedAt *int64
+	s.db.QueryRow(`SELECT recovery_wrapped_key IS NOT NULL, recovery_set_at, recovery_used_at FROM users WHERE id = ?`,
+		userID).Scan(&hasRecovery, &recoverySetAt, &recoveryUsedAt)
 	_, totpEnabled := s.userTOTP(userID)
-	writeJSON(w, http.StatusOK, map[string]any{"credentials": list, "hasRecovery": hasRecovery, "totpEnabled": totpEnabled})
+	writeJSON(w, http.StatusOK, map[string]any{"credentials": list, "hasRecovery": hasRecovery, "totpEnabled": totpEnabled,
+		"recoverySetAt": recoverySetAt, "recoveryUsedAt": recoveryUsedAt})
 }
 
 func (s *server) handleAddCredBegin(w http.ResponseWriter, r *http.Request, userID int64) {
@@ -196,6 +200,10 @@ func (s *server) handleDeleteCredential(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	s.db.Exec(`DELETE FROM credentials WHERE id = ? AND user_id = ?`, req.CredentialID, userID)
+	// Sessions don't record which passkey opened them, so revoking one ends
+	// every other session: whoever logged in with the revoked passkey is out.
+	// The session doing the revoking stays.
+	s.revokeSessions(userID, currentSessionID(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -220,7 +228,7 @@ func (s *server) handleSetRecovery(w http.ResponseWriter, r *http.Request, userI
 		return
 	}
 	hash := sha256.Sum256(verifier)
-	if _, err := s.db.Exec(`UPDATE users SET recovery_verifier = ?, recovery_wrapped_key = ? WHERE id = ?`,
+	if _, err := s.db.Exec(`UPDATE users SET recovery_verifier = ?, recovery_wrapped_key = ?, recovery_set_at = unixepoch() WHERE id = ?`,
 		hash[:], wrapped, userID); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -312,6 +320,10 @@ func (s *server) handleRecoverFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	var recoveryWrapped []byte
 	s.db.QueryRow(`SELECT recovery_wrapped_key FROM users WHERE id = ?`, cer.userID).Scan(&recoveryWrapped)
+	s.db.Exec(`UPDATE users SET recovery_used_at = unixepoch() WHERE id = ?`, cer.userID)
+	// Recovery means the old passkeys are lost or no longer trusted: end every
+	// session that was opened with them before issuing the new one.
+	s.revokeSessions(cer.userID, "")
 	s.createSession(w, cer.userID)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"credentialId":       credID,

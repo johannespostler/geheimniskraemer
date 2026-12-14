@@ -233,6 +233,9 @@ func (s *server) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	if credJSON, err := json.Marshal(cred); err == nil {
 		s.db.Exec(`UPDATE credentials SET credential_data = ? WHERE id = ? AND user_id = ?`, credJSON, credID, u.id)
 	}
+	// Recorded at the assertion, before any TOTP step-up: a passkey that got
+	// this far was used, whether or not the login then completed.
+	s.db.Exec(`UPDATE credentials SET last_used_at = unixepoch() WHERE id = ? AND user_id = ?`, credID, u.id)
 	// Step-up: a synced (backup-eligible) passkey lives in a cloud account we
 	// don't trust on its own — if the user opted into TOTP, pause here. No
 	// session, no wrapped key until the code (or a trusted device) checks out.

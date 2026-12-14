@@ -73,6 +73,35 @@ func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// revokeSessions ends the user's sessions. With keep set (a session id hash),
+// that one session survives — used when the request itself comes from a
+// session that should stay logged in.
+func (s *server) revokeSessions(userID int64, keep string) {
+	s.db.Exec(`DELETE FROM sessions WHERE user_id = ? AND id != ?`, userID, keep)
+}
+
+// currentSessionID returns the stored id (token hash) of the session the
+// request is authenticated with, or "" if there is none.
+func currentSessionID(r *http.Request) string {
+	ck, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return ""
+	}
+	return hashToken(ck.Value)
+}
+
+// handleSignOutEverywhere ends every session of the user, including the one
+// making the request. Passkeys and trusted devices are untouched: this only
+// throws out whoever is logged in right now.
+func (s *server) handleSignOutEverywhere(w http.ResponseWriter, r *http.Request, userID int64) {
+	s.revokeSessions(userID, "")
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // csrfGuard rejects mutating /api requests without the custom header.
 // SameSite=Strict already blocks cross-site cookie sends; the header check
 // covers older browsers and non-cookie-bearing forged requests.

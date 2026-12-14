@@ -326,8 +326,9 @@ async function openSettings() {
     const name = document.createElement("strong");
     name.textContent = labelName;
     const meta = document.createElement("small");
-    meta.textContent = new Date(c.createdAt * 1000).toLocaleDateString()
+    meta.textContent = "added " + new Date(c.createdAt * 1000).toLocaleDateString()
       + (c.backupEligible ? " — synced" : " — device-bound")
+      + (c.lastUsedAt ? ` — last login ${when(c.lastUsedAt)}` : " — no login yet")
       + (c.hasVaultKey ? "" : " — no vault key, cannot unlock");
     label.append(name, meta);
     let fix = null;
@@ -364,7 +365,7 @@ async function openSettings() {
     del.className = "copy danger-text";
     del.setAttribute("aria-label", `Revoke ${labelName}`);
     del.onclick = async () => {
-      if (!confirm("Revoke this passkey? It will no longer unlock the vault.")) return;
+      if (!confirm("Revoke this passkey? It will no longer unlock the vault, and all your other devices are signed out.")) return;
       await api("/api/credentials/delete", { credentialId: c.id }).catch(fail);
       openSettings().catch(fail);
     };
@@ -381,9 +382,24 @@ async function openSettings() {
   if (info.totpEnabled) await renderTrustedDevices();
 
   $("recovery-status").textContent = info.hasRecovery
-    ? "A recovery code is set." : "No recovery code set — lose all passkeys and the vault is gone.";
+    ? "A recovery code is set"
+      + (info.recoverySetAt ? `, created ${when(info.recoverySetAt)}` : "")
+      + (info.recoveryUsedAt ? `. Recovery was last used ${when(info.recoveryUsedAt)}.` : ". Recovery has never been used.")
+    : "No recovery code set — lose all passkeys and the vault is gone.";
   leaveList();
   showPanel("settings");
+}
+
+// Unix seconds → local date and time, for the usage lines in settings.
+function when(unix) {
+  return new Date(unix * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+// Ends every session on the server, this one included, then locks.
+async function signOutEverywhere() {
+  if (!confirm("Sign out everywhere? Every device and browser, including this one, has to unlock again.")) return;
+  await api("/api/sessions/revoke-all", {});
+  lock();
 }
 
 async function renderTrustedDevices() {
@@ -930,6 +946,7 @@ function init() {
     $("synced-banner").hidden = true;
   };
   $("btn-regen-recovery").onclick = () => regenerateRecovery().catch(fail);
+  $("btn-signout-all").onclick = () => signOutEverywhere().catch(fail);
   $("btn-import").onclick = pickImportFile;
   $("btn-import-cancel").onclick = () => showPanel("settings");
   $("btn-show-recover").onclick = () => show("recover");

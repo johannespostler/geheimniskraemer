@@ -87,6 +87,7 @@ func newServer(db *sql.DB, origin, proxySecret string) (*server, http.Handler, e
 	mux.HandleFunc("POST /api/login/totp", authRL.wrap(s.handleLoginTOTP))
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/me", s.requireAuth(s.handleMe))
+	mux.HandleFunc("POST /api/sessions/revoke-all", s.requireAuth(s.handleSignOutEverywhere))
 	mux.HandleFunc("POST /api/credentials/vault-key", s.requireAuth(s.handleSetVaultKey))
 	mux.HandleFunc("GET /api/credentials", s.requireAuth(s.handleListCredentials))
 	mux.HandleFunc("POST /api/credentials/add/begin", s.requireAuth(s.handleAddCredBegin))

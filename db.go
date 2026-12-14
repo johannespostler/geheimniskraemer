@@ -77,6 +77,10 @@ func openDB(path string) (*sql.DB, error) {
 		`ALTER TABLE users ADD COLUMN totp_fails INTEGER NOT NULL DEFAULT 0`,             // consecutive wrong codes
 		`ALTER TABLE users ADD COLUMN totp_locked_until INTEGER`,                         // unix time; NULL = not locked
 		`ALTER TABLE users ADD COLUMN totp_fails_since_login INTEGER NOT NULL DEFAULT 0`, // shown to the user at next login
+		// Usage timestamps, shown in settings so unexpected use or tampering is visible.
+		`ALTER TABLE credentials ADD COLUMN last_used_at INTEGER`, // last successful login assertion; NULL = never
+		`ALTER TABLE users ADD COLUMN recovery_set_at INTEGER`,    // when the current recovery code was stored
+		`ALTER TABLE users ADD COLUMN recovery_used_at INTEGER`,   // last completed recovery; NULL = never
 	} {
 		if _, err := db.Exec(alter); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			db.Close()

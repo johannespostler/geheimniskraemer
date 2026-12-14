@@ -132,6 +132,10 @@ test("register, entries, re-login, recovery code rotation and recovery", async (
   // --- rotate the recovery code (guide is auto-confirmed)
   await page.click("#btn-settings");
   await expect(page.locator("#settings")).toBeVisible();
+  // usage is recorded and shown: the passkey just logged in, recovery never ran
+  await expect(page.locator("#cred-list small")).toContainText("last login");
+  await expect(page.locator("#recovery-status")).toContainText("created");
+  await expect(page.locator("#recovery-status")).toContainText("never been used");
   await page.click("#btn-regen-recovery");
   await expect(page.locator("#recovery-code")).toBeVisible({ timeout: 15_000 });
   const secondCode = (await page.locator("#code-text").textContent()).trim();
@@ -150,6 +154,9 @@ test("register, entries, re-login, recovery code rotation and recovery", async (
   await page.click("#btn-recover");
   await expect(page.locator("#vault")).toBeVisible({ timeout: 15_000 });
   await expect(page.locator("#list strong")).toHaveText("Example");
+  await page.click("#btn-settings");
+  await expect(page.locator("#recovery-status")).toContainText("Recovery was last used");
+  await page.click("#btn-settings");
 
   // --- the old code must be dead after rotation
   await page.click("#btn-lock");
@@ -410,6 +417,12 @@ test("entry management, search, keyboard flows, passkeys and import", async ({ p
   await expect(page.locator("#vault")).toBeVisible({ timeout: 15_000 });
   await expect(page.locator("#search")).toHaveValue("");
   await expect(page.locator("#list li")).toHaveCount(3);
+
+  // --- sign out everywhere: the server drops the session and the vault locks
+  await page.click("#btn-settings");
+  await page.click("#btn-signout-all");
+  await expect(page.locator("#login")).toBeVisible();
+  expect((await page.request.get("/api/me")).status()).toBe(401);
 });
 
 // Failure paths: an authenticator without PRF gets the tailored error, and a
